@@ -1,0 +1,34 @@
+{
+  "manifest_version": 3,
+  "name": "Wolfpack",
+  "short_name": "Wolfpack",
+  "version": "1.2.0",
+  "description": "Wolfpack: stocks and ETFs, watchlist, portfolio, analyst ratings and an AI assistant. Synced across Chrome, desktop and Android.",
+  "action": {
+    "default_popup": "index.html",
+    "default_title": "Wolfpack",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "32": "icons/icon-32.png",
+      "48": "icons/icon-48.png",
+      "128": "icons/icon-128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon-16.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
+  "permissions": [
+    "storage"
+  ],
+  "host_permissions": [
+    "https://query1.finance.yahoo.com/*",
+    "https://query2.finance.yahoo.com/*",
+    "https://fc.yahoo.com/*",
+    "https://*.supabase.co/*"
+  ],
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'self'; connect-src 'self' https://dwolfpack.github.io https://query1.finance.yahoo.com https://query2.finance.yahoo.com https://fc.yahoo.com https://*.supabase.co wss://*.supabase.co"
+  }
+}
