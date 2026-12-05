@@ -17,6 +17,6 @@ edit("sw.js", (s) => s.replace(/const CACHE = "[^"]+";/, `const CACHE = "wolfpac
 const run = (c) => execSync(c, { stdio: "inherit" });
 run("git add -A");
 run(`git commit -m "Release ${version}${notes ? `: ${notes.replace(/"/g, "'")}` : ""}"`);
-run(`git tag v${version}`);
+run(`git tag -a v${version} -m "Wolfpack ${version}"`);
 run("git push --follow-tags");
 console.log(`\nReleased ${version}. The web app updates in about a minute; extension users get a banner.`);
