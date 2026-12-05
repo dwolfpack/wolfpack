@@ -1,6 +1,6 @@
 // Service worker for the installable web app (not used by the extension).
 // App shell: cache-first. Everything else (Supabase, quotes): network only.
-const CACHE = "wolfpack-1.2.0";
+const CACHE = "wolfpack-1.3.0";
 const SHELL = [
   "./", "./index.html", "./styles.css", "./app.js", "./config.js", "./theme.js", "./version.json",
   "./vendor/supabase.js", "./manifest.webmanifest",

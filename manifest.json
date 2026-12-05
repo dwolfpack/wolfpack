@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Wolfpack",
   "short_name": "Wolfpack",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "Wolfpack: stocks and ETFs, watchlist, portfolio, analyst ratings and an AI assistant. Synced across Chrome, desktop and Android.",
   "action": {
     "default_popup": "index.html",

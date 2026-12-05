@@ -9,6 +9,7 @@ Stocks and ETFs in one place: a watchlist, your portfolio, analyst buy/sell rati
   - **Stocks:** analyst consensus (Strong buy to Sell), the buy/hold/sell split, price target range and upside, and key stats.
   - **ETFs:** expense ratio, category, assets, yield, YTD return and top holdings.
   - **Links:** a button to open the stock on Yahoo Finance. Ctrl/Cmd-click or middle-click a row to go straight there.
+- **Import from screenshot:** on the Portfolio tab, choose, drop or paste (Ctrl+V) up to 4 screenshots of your broker's holdings page. Claude reads tickers, shares and average cost. You review and edit every row (unknown tickers and guesses are flagged) before anything is saved. Existing holdings are updated to the screenshot's numbers. In the extension, the button opens a full tab, because file pickers close popups. Pasting works in the popup too.
 - **Ask:** chat with Claude about your actual holdings ("What should I buy next to diversify?", "Is NVDA too big a share of my portfolio?").
 
 **How it works:** this one folder is both the Chrome extension (popup) and an installable web app (PWA) for desktop and Android. The list lives in your own free Supabase project, and every device reads and writes the same table with live updates.
@@ -52,6 +53,7 @@ supabase functions deploy quotes
 # Ask tab (optional): needs an Anthropic API key from https://console.anthropic.com
 supabase secrets set ANTHROPIC_API_KEY=sk-ant-...
 supabase functions deploy ask
+supabase functions deploy import   # screenshot import, uses the same key
 ```
 
 Run these from this folder (the one that contains `supabase/`). Only signed-in users can call `ask`, so nobody else can spend your API credits. Each question costs roughly a cent or two with the default model (`claude-sonnet-5-5`). To change it: `supabase secrets set ANTHROPIC_MODEL=...`.

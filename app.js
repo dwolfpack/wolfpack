@@ -4,7 +4,9 @@
 
   const CFG = window.STOCKWATCH_CONFIG || {};
   const IS_EXT = location.protocol === "chrome-extension:";
-  if (IS_EXT) document.documentElement.classList.add("ext");
+  // In the extension, "#import" opens as a full tab (a file picker would close the popup).
+  const AS_TAB = IS_EXT && location.hash.startsWith("#import");
+  if (IS_EXT && !AS_TAB) document.documentElement.classList.add("ext");
 
   const HAS_CLOUD = !!(CFG.supabaseUrl && CFG.supabaseAnonKey && window.supabase);
   const sb = HAS_CLOUD
@@ -637,7 +639,7 @@
     if (opts.focusShares) setTimeout(() => $("pos-shares")?.focus(), 60);
   }
   function closeSheet() {
-    openSym = null; el.sheetWrap.hidden = true; el.sheet.innerHTML = "";
+    openSym = null; imp = null; el.sheetWrap.hidden = true; el.sheet.innerHTML = "";
     document.documentElement.classList.remove("sheet-open");
   }
 
@@ -826,7 +828,215 @@
     const shares = num($("pos-shares").value), avg = num($("pos-avg").value);
     setPosition(openSym, shares > 0 ? shares : null, shares > 0 && avg > 0 ? avg : null);
   });
-  document.addEventListener("keydown", (e) => { if (e.key === "Escape" && openSym) closeSheet(); });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape" && (openSym || imp)) closeSheet(); });
+
+  // ---------- screenshot import ----------
+  // State machine: pick -> reading -> review (or error). Rows are edited in place before applying.
+  let imp = null;
+  const IMP_MAX = 4;
+
+  function openImport(files) {
+    if (IS_EXT && !AS_TAB && !files?.length) {
+      // Popups close when a file dialog opens, so do the picking in a tab.
+      chrome.tabs.create({ url: chrome.runtime.getURL("index.html#import") }).then(() => window.close(), () => {});
+      return;
+    }
+    openSym = null;
+    imp = { step: "pick", images: [], rows: [], warnings: [], broker: "", error: "" };
+    el.sheetWrap.hidden = false;
+    document.documentElement.classList.add("sheet-open");
+    if (files?.length) addImportFiles(files); else renderImport();
+  }
+
+  async function shrink(file) {
+    // Downscale to keep uploads small and fast; screenshots stay readable at 1600px.
+    const bmp = await createImageBitmap(file);
+    const max = 1600, k = Math.min(1, max / Math.max(bmp.width, bmp.height));
+    const c = document.createElement("canvas");
+    c.width = Math.round(bmp.width * k); c.height = Math.round(bmp.height * k);
+    const ctx = c.getContext("2d");
+    ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, c.width, c.height);
+    ctx.drawImage(bmp, 0, 0, c.width, c.height);
+    const url = c.toDataURL("image/jpeg", 0.86);
+    return { url, media_type: "image/jpeg", data: url.split(",")[1] };
+  }
+
+  async function addImportFiles(files) {
+    const imgs = [...files].filter((f) => f.type.startsWith("image/"));
+    if (!imgs.length) { toast("That isn't an image"); return; }
+    for (const f of imgs) {
+      if (imp.images.length >= IMP_MAX) { toast(`Up to ${IMP_MAX} screenshots at a time`); break; }
+      try { imp.images.push(await shrink(f)); } catch { toast("Couldn't read that image"); }
+    }
+    imp.step = "pick";
+    renderImport();
+  }
+
+  async function readScreenshots() {
+    if (!sb) { imp.step = "error"; imp.error = "Screenshot import uses Claude through your Supabase project. Add your Supabase keys in config.js and deploy the \"import\" function (README, step 2)."; return renderImport(); }
+    if (state.mode !== "cloud") { imp.step = "error"; imp.error = "Sign in to import screenshots. Open the account menu (top right) and choose \"Sign in to sync\"."; return renderImport(); }
+    imp.step = "reading"; renderImport();
+    try {
+      const data = await fn("import", { images: imp.images.map(({ media_type, data }) => ({ media_type, data })) });
+      imp.broker = data.broker || ""; imp.warnings = data.warnings || [];
+      imp.rows = mergeRows((data.holdings || []).map((h) => ({
+        on: true, symbol: normSym(h.symbol), name: h.name || "", shares: num(h.shares), avg: num(h.avg_cost),
+        currency: h.currency || "", confidence: h.confidence || "high", note: h.note || "", status: "checking",
+      })).filter((r) => r.symbol && r.shares > 0));
+      if (!imp.rows.length) { imp.step = "error"; imp.error = "No holdings found in that screenshot. Try the page that lists each position with its quantity."; return renderImport(); }
+      imp.step = "review"; renderImport();
+      validateImportRows();
+    } catch (e) {
+      imp.step = "error";
+      imp.error = e.status === 404 ? "The \"import\" function isn't deployed yet. Run: supabase functions deploy import (README, step 2)."
+        : e.status === 401 ? "Your sign-in expired. Sign in again and retry."
+        : `Couldn't read the screenshot: ${e.message}`;
+      renderImport();
+    }
+  }
+
+  function mergeRows(rows) {
+    const by = new Map();
+    for (const r of rows) {
+      const m = by.get(r.symbol);
+      if (!m) { by.set(r.symbol, r); continue; }
+      const total = m.shares + r.shares;
+      m.avg = m.avg != null && r.avg != null ? (m.avg * m.shares + r.avg * r.shares) / total : (m.avg ?? r.avg);
+      m.shares = total;
+    }
+    return [...by.values()];
+  }
+
+  async function validateImportRows() {
+    const syms = [...new Set(imp.rows.map((r) => r.symbol))];
+    let qs = [];
+    try { qs = await fetchQuotes(syms); } catch { /* leave as unknown */ }
+    if (!imp) return;
+    const found = new Map(qs.filter((q) => q && !q.error && q.price != null).map((q) => [q.symbol, q]));
+    for (const r of imp.rows) {
+      const q = found.get(r.symbol);
+      if (q) { state.quotes.set(r.symbol, q); r.status = "ok"; if (!r.name) r.name = q.name; r.type = q.type; }
+      else { r.status = qs.length ? "bad" : "unknown"; if (r.status === "bad") r.on = false; }
+    }
+    renderImport();
+  }
+
+  function rowStatus(r) {
+    const ex = state.items.find((i) => i.symbol === r.symbol);
+    if (r.status === "bad") return `<span class="badge bad">Ticker not found</span>`;
+    if (r.status === "checking") return `<span class="badge">Checking…</span>`;
+    if (ex?.shares > 0) return `<span class="badge upd">Updates ${fmtNum(ex.shares, ex.shares % 1 ? 3 : 0)} sh</span>`;
+    if (ex) return `<span class="badge upd">On watchlist</span>`;
+    return `<span class="badge new">New</span>`;
+  }
+
+  function renderImport() {
+    if (!imp) return;
+    const head = `<div class="grabber"></div>
+      <div class="sh-head">
+        <span class="mark" aria-hidden="true" style="width:30px;height:38px"></span>
+        <div class="sh-id"><h2 class="sh-sym" id="sh-sym">Import from screenshot</h2><div class="sh-name">${imp.broker ? esc(imp.broker) : "Holdings page from any broker or app"}</div></div>
+        <button class="icon-btn sh-close" data-close type="button" aria-label="Close"><svg viewBox="0 0 24 24" width="18" height="18"><path d="M6 6l12 12M18 6 6 18" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg></button>
+      </div>`;
+    let body = "";
+    if (imp.step === "pick") {
+      const thumbs = imp.images.length ? `<div class="thumbs">${imp.images.map((im, i) => `<figure><img src="${im.url}" alt="Screenshot ${i + 1}"><button type="button" data-imp-del="${i}" aria-label="Remove screenshot">×</button></figure>`).join("")}</div>` : "";
+      body = `<div class="drop" id="imp-drop">
+          <span class="mark" aria-hidden="true"></span>
+          <h3>${imp.images.length ? "Add more, or read them" : "Drop, paste or choose screenshots"}</h3>
+          <p>Use the page that lists each position with its quantity. Several screenshots of a long list are fine (up to ${IMP_MAX}).</p>
+          <button class="btn btn-soft" type="button" data-imp-choose>Choose images</button>
+        </div>
+        ${thumbs}
+        <p class="imp-tip"><b>Paste works too:</b> take a screenshot (Win+Shift+S, Cmd+Shift+4, or your phone's screenshot) and press Ctrl+V / Cmd+V here. Images go to Claude only to read the numbers, and nothing is saved until you confirm.</p>
+        <div class="imp-foot"><button class="btn btn-primary" type="button" data-imp-read ${imp.images.length ? "" : "disabled"}>Read holdings</button></div>`;
+    } else if (imp.step === "reading") {
+      body = `<div class="reading"><span class="mark" aria-hidden="true"></span><b>Reading your screenshot…</b><p>Finding tickers, shares and average cost. This takes a few seconds.</p></div>`;
+    } else if (imp.step === "error") {
+      body = `<div class="imp-warn" style="margin-top:14px"><b>Couldn't import.</b> ${esc(imp.error)}</div>
+        <div class="imp-foot"><button class="btn btn-soft" type="button" data-imp-back>Back</button>${imp.images.length ? `<button class="btn btn-primary" type="button" data-imp-read>Try again</button>` : ""}</div>`;
+    } else {
+      const sel = imp.rows.filter((r) => r.on && r.status !== "bad").length;
+      const warn = [...imp.warnings, ...(imp.rows.some((r) => r.confidence !== "high") ? ["Rows marked “check” were inferred, not read directly. Make sure they match your broker."] : [])];
+      body = `<div class="imp-head" style="margin-top:14px"><span></span><span>Ticker</span><span>Shares</span><span>Avg cost</span></div>
+        <ul class="imp-list">${imp.rows.map((r, i) => `
+          <li class="imp-row${r.on ? "" : " off"}">
+            <input type="checkbox" data-imp-on="${i}" ${r.on ? "checked" : ""} aria-label="Include ${esc(r.symbol)}">
+            <input type="text" class="sym-in" data-imp-f="symbol" data-i="${i}" value="${esc(r.symbol)}" spellcheck="false" aria-label="Ticker">
+            <input type="number" inputmode="decimal" step="any" min="0" data-imp-f="shares" data-i="${i}" value="${r.shares ?? ""}" aria-label="Shares">
+            <input type="number" inputmode="decimal" step="any" min="0" data-imp-f="avg" data-i="${i}" value="${r.avg != null ? +r.avg.toFixed(4) : ""}" placeholder="Optional" aria-label="Average cost">
+            <div class="imp-meta">${rowStatus(r)}${r.confidence !== "high" ? `<span class="badge ${r.confidence === "low" ? "low" : "med"}" title="${esc(r.note)}">Check</span>` : ""}<span>${esc(r.name)}${r.currency === "ILA" ? " · cost in agorot" : r.currency && r.currency !== "USD" ? ` · ${esc(r.currency)}` : ""}${r.note ? ` · ${esc(r.note)}` : ""}</span></div>
+          </li>`).join("")}</ul>
+        ${warn.length ? `<div class="imp-warn"><b>Double-check:</b> ${warn.map(esc).join(" ")}</div>` : ""}
+        <p class="imp-tip" style="margin-top:10px">Holdings you already have are set to the screenshot's numbers. Others stay as they are.</p>
+        <div class="imp-foot"><button class="btn btn-soft" type="button" data-imp-back>Back</button><button class="btn btn-primary" type="button" data-imp-apply ${sel ? "" : "disabled"}>Import ${sel} holding${sel === 1 ? "" : "s"}</button></div>`;
+    }
+    el.sheet.innerHTML = head + body;
+    const drop = $("imp-drop");
+    if (drop) {
+      drop.addEventListener("dragover", (e) => { e.preventDefault(); drop.classList.add("over"); });
+      drop.addEventListener("dragleave", () => drop.classList.remove("over"));
+      drop.addEventListener("drop", (e) => { e.preventDefault(); drop.classList.remove("over"); addImportFiles(e.dataTransfer.files); });
+    }
+  }
+
+  async function applyImport() {
+    const rows = imp.rows.filter((r) => r.on && r.status !== "bad" && r.symbol && r.shares > 0);
+    let pos = state.items.reduce((m, i) => Math.max(m, i.position ?? 0), 0);
+    const jobs = [];
+    for (const r of rows) {
+      const avg = r.avg > 0 ? r.avg : null;
+      const ex = state.items.find((i) => i.symbol === r.symbol);
+      if (ex) {
+        ex.shares = r.shares; if (avg != null) ex.avg_cost = avg;
+        jobs.push(() => persistUpdate(r.symbol, { shares: ex.shares, avg_cost: ex.avg_cost }, true));
+      } else {
+        const item = { symbol: r.symbol, name: r.name, type: r.type || "", position: ++pos, shares: r.shares, avg_cost: avg };
+        state.items.push(item); state.fresh.add(r.symbol);
+        jobs.push(() => persistAdd(item));
+      }
+    }
+    closeSheet();
+    if (state.tab !== "port") switchTab("port"); else render();
+    let failed = 0;
+    for (const j of jobs) { try { await j(); } catch { failed++; } }
+    saveCache();
+    toast(failed ? `Imported, but ${failed} couldn't sync. Check your connection.` : `Imported ${rows.length} holding${rows.length === 1 ? "" : "s"}`);
+    refreshQuotes();
+  }
+
+  const fileInput = $("import-file");
+  $("import-btn").addEventListener("click", () => openImport());
+  fileInput.addEventListener("change", () => { if (imp) addImportFiles(fileInput.files); fileInput.value = ""; });
+  el.sheetWrap.addEventListener("click", (e) => {
+    if (!imp) return;
+    if (e.target.closest("[data-imp-choose]")) return fileInput.click();
+    const del = e.target.closest("[data-imp-del]");
+    if (del) { imp.images.splice(+del.dataset.impDel, 1); return renderImport(); }
+    if (e.target.closest("[data-imp-read]")) return readScreenshots();
+    if (e.target.closest("[data-imp-back]")) { imp.step = "pick"; return renderImport(); }
+    if (e.target.closest("[data-imp-apply]")) return applyImport();
+  });
+  el.sheetWrap.addEventListener("change", (e) => {
+    if (!imp) return;
+    const on = e.target.closest("[data-imp-on]");
+    if (on) { imp.rows[+on.dataset.impOn].on = on.checked; return renderImport(); }
+    const f = e.target.closest("[data-imp-f]");
+    if (!f) return;
+    const r = imp.rows[+f.dataset.i];
+    if (f.dataset.impF === "symbol") {
+      const v = normSym(f.value);
+      if (v && v !== r.symbol) { r.symbol = v; r.status = "checking"; r.name = ""; r.confidence = "high"; r.note = ""; renderImport(); validateImportRows(); }
+    } else if (f.dataset.impF === "shares") { r.shares = num(f.value); renderImport(); }
+    else { r.avg = num(f.value); }
+  });
+  // Paste a screenshot anywhere on the Portfolio tab (or into the import sheet).
+  document.addEventListener("paste", (e) => {
+    const files = [...(e.clipboardData?.files || [])].filter((f) => f.type.startsWith("image/"));
+    if (!files.length) return;
+    if (imp) { e.preventDefault(); addImportFiles(files); return; }
+    if (state.tab === "port" && !openSym && !el.main.hidden) { e.preventDefault(); openImport(files); }
+  });
 
   // ---------- Ask ----------
   function buildContext() {
@@ -1166,6 +1376,8 @@
     if (safeGet("sw.mode") === "local") return enterLocal();
     setAuthMode(false); showView("auth");
   }
-  boot();
+  boot().then(() => {
+    if (location.hash.startsWith("#import") && !el.main.hidden) { switchTab("port"); openImport([]); history.replaceState(null, "", location.pathname); }
+  });
   checkExtensionUpdate();
 })();
